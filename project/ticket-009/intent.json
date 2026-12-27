@@ -15,7 +15,8 @@
     "project/TICKETS.md",
     ".governance/standard-packs.json",
     ".governance/standard_pack_check.py",
-    ".governance/standard-adoption.json"
+    ".governance/standard-adoption.json",
+    ".governance/manifest.json"
   ],
   "forbiddenPaths": [
     "project/ticket-*/user-*.md"
@@ -25,7 +26,7 @@
   "conflictsWith": [],
   "integrationTicket": null,
   "delivery": {
-    "acceptedBaseSha": "712b92b1da627c4898d88144df6e4b24e9a91055",
+    "acceptedBaseSha": "166341c74a5478cb621005678a94384f1de7f35a",
     "targetBranch": "main",
     "outcome": "Install Wellmanifest standard-packs catalog, validator, and baseline standard-adoption manifest in .governance/.",
     "nonGoals": [
@@ -48,7 +49,8 @@
           "paths": [
             ".governance/standard-packs.json",
             ".governance/standard_pack_check.py",
-            ".governance/standard-adoption.json"
+            ".governance/standard-adoption.json",
+            ".governance/manifest.json"
           ]
         }
       ],

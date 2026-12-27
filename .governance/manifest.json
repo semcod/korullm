@@ -43,6 +43,11 @@
       },
       "governance": {
         "ownedPaths": [
+          ".gitignore",
+          ".gitattributes",
+          ".cache",
+          ".subactor/**",
+          ".githooks/**",
           ".governance/**",
           "AGENTS.md",
           "README.md",
