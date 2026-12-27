@@ -15,6 +15,7 @@ Install `.governance/standard-packs.json`, `.governance/standard_pack_check.py`,
 - [x] AC-01: `python3 .governance/standard_pack_check.py --root .` passes with `findings=0`.
 - [x] AC-02: `./project/governance-check.sh` passes with 0 errors.
 - [x] AC-03: Assign `.gitignore`, `.gitattributes`, `.cache`, `.subactor/**`, and `.githooks/**` to `governance.ownedPaths` in `.governance/manifest.json` to prepare `wellmanifest/new-project` `0.20.186` adoption.
+- [x] AC-04: Assign the remaining 10 standard-managed governance paths (`.aider.conf.yml`, `.cursor/rules/**`, `.github/copilot-instructions.md`, `.github/workflows/new-project-*.yml`, `CLAUDE.md`, `GEMINI.md`, `scripts/install-agent-hosts.sh`, `wellmanifest_governance.py`, `worktree-guard.yaml`) to `governance.ownedPaths`.
 
 ## Participants
 
