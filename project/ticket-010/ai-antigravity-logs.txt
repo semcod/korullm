@@ -1,0 +1,2 @@
+2026-12-27T20:54Z allocated ticket-010 via v0.20.186 new-ticket.sh --standard-adoption-plan
+2026-12-27T20:55Z applied wellmanifest/new-project 0.20.186 at d27c2562dc9f0d4caa8c0ce77be9db98658e29ac

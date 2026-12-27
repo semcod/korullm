@@ -12,8 +12,28 @@ równoległe worktree są dozwolone, nachodzące zmiany nie.
 
 ## Meaning
 
-`001` — przecięcie brudnych albo niezmergowanych ścieżek (`git status` +
-`git diff` względem merge-base).
+`001` — rzeczywisty konkurencyjny wkład: brudne zmiany wobec brudnych zmian
+lub nowych commitów drugiej strony. Gdy oba checkouty widzą ten sam SHA
+`origin/<default>`, wkład każdego jest liczony od jego wspólnego przodka z
+tym SHA. Zmiany odziedziczone z main nie należą do nowego writera.
+Dla rozbieżnych commitów sprawdzany jest merge; konflikt przypisuje się parze
+tylko na ścieżce, na której obie strony wnoszą wkład. Konflikt starej gałęzi
+z main pozostaje widoczny w jej stanie, ale nie blokuje niezależnego writera.
+Brak zgodnych refów albo odczytu obiektów zachowuje konserwatywne sprawdzanie
+od wspólnego przodka pary. Tak samo traktowane są historie ze zmianą nazwy:
+Git może zgłosić konflikt pod inną ścieżką niż pierwotna edycja. Checker nie
+pobiera refów i nie zatwierdza merge'a.
+W przypadku pierwszej adopcji natywnego governance
+główny checkout może tymczasowo zachowywać dokładnie zweryfikowany pakiet
+instalatora z `.subactor/receipts/bootstrap-adoption.json` na `baseSha` —
+checker zdejmuje wtedy z porównania tej jednej pary wyłącznie niezmienione,
+niezestage'owane pliki instalatora powiązane z kanonicznym worktree ticketu
+pierwszej adopcji (`delivery.standardAdoption.fromRevision: null`, opublikowany
+lock). Każda modyfikacja bajtu na głównym checkoucie, plik obcy, plik w indeksie,
+symlink, przesunięty `HEAD` lub brak opublikowanego locka nadal fail-closed zwraca `001`.
+
+Gdy zachowane kanoniczne worktree powiązane po squash-merge ma czyste drzewo robocze i indeks (bez zmian roboczych, untracked ani flag `assume-unchanged`), zwolniony kanoniczny lease (`phase: released`, `publicationFrozen: false`), nieanulowany zweryfikowany receipt `merged` zgodny z dokładnym `HEAD` gałęzi i targetem oraz identyczne bajty/tryby w ramach `allowedPaths`, `contested_paths` zdejmuje te ścieżki wyłącznie do odczytu bez usuwania ani mutacji zachowanego checkoutu. Zmiany robocze, nowe commity poza `headSha` receiptu, niezwolnione/niezgodne lease'y, anulowane/rozbieżne receipty, rozbieżny target, ścieżki poza `allowedPaths`, niekanoniczne worktree oraz symlinki nadal fail-closed zwracają `001`.
+
 `002` — dwa `IN_PROGRESS` intent.json w różnych worktree deklarują nachodzące
 `allowedPaths` i żadne nie wymienia drugiego w `conflictsWith`.
 `003` — audyt nie dał się bezpiecznie dokończyć.
@@ -29,6 +49,15 @@ Ticket liczy się tylko w tym worktree, którego **branch** jest jego branchem �
 scalona kopia katalogu ticketu w innym worktree nie jest drugim pisarzem.
 
 ## Safe resolution
+
+Najpierw porównaj dokładne HEAD-y, wspólnego przodka i rzeczywiste brudne
+ścieżki. Snapshot tego samego HEAD-a z samymi plikami śledzenia ticketu nie
+jest drugim writerem kodu. Zachowaj go; sama kwarantanna nie wymaga usunięcia
+ani nowego pytania do użytkownika. Błąd klasyfikacji napraw w standardzie z
+testem regresji i adoptuj zweryfikowany pakiet, bez obchodzenia hooka.
+Procedura poniżej dotyczy potwierdzonej konkurencyjnej zmiany. Zasady decyzji:
+`docs/AGENT_DECISIONS.md` w HOME, a u adoptera
+`.governance/AGENT_DECISIONS.md`.
 
 1. Zatrzymaj jednego writera albo przenieś nachodzące ścieżki do jednego
    ticketu / workstreamu integracyjnego.
