@@ -29,7 +29,7 @@ STALE_CODE = "GOV-REMEDIATION-003"
 PROJECTION_CODE = "GOV-REMEDIATION-004"
 
 INTENT_ID = re.compile(r"RI-[A-Z0-9][A-Z0-9-]*")
-TICKET_ID = re.compile(r"ticket-[0-9]{3}")
+TICKET_ID = re.compile(r"ticket-[0-9]{3,}")
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 FINDING_ID = re.compile(r"F-[A-Z0-9][A-Z0-9-]*")
 ACTION_ID = re.compile(r"A-[A-Z0-9][A-Z0-9-]*")
@@ -37,6 +37,10 @@ VERIFICATION_ID = re.compile(r"V-[A-Z0-9][A-Z0-9-]*")
 CRITERION_ID = re.compile(r"AC-[0-9]+")
 DIAGNOSTIC_CODE = re.compile(r"[A-Z][A-Z0-9]*(?:[_-][A-Z0-9]+)*")
 DIGEST = re.compile(r"[0-9a-f]{64}")
+SOURCE_DATE_TIME = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]+)?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})"
+)
 
 FINDING_CATEGORIES = {
     "FALSE_POSITIVE",
@@ -134,6 +138,30 @@ def _expect_object(
         errors.append(_issue(MALFORMED_CODE, path, "must be an object"))
         return {}
     return value
+
+
+
+def _cross_check_record(
+    value: dict[str, Any],
+    string_fields: tuple[str, ...],
+    object_fields: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Copy already diagnosed collections for safe cross-field checks.
+
+    Preserve exact string bytes and the original input/digest. Invalid entries
+    remain rejected by the preceding field validators, never repaired or
+    promoted into a valid plan by this private view.
+    """
+    result = dict(value)
+    for field in string_fields:
+        raw = value.get(field)
+        result[field] = ([item for item in raw if isinstance(item, str)]
+                         if isinstance(raw, list) else [])
+    for field in object_fields:
+        raw = value.get(field)
+        result[field] = ([item for item in raw if isinstance(item, dict)]
+                         if isinstance(raw, list) else [])
+    return result
 
 
 def _exact_fields(
@@ -292,7 +320,34 @@ def _cycles(graph: dict[str, list[str]]) -> list[list[str]]:
 
 
 def _matches(path: str, patterns: list[str]) -> bool:
-    return any(fnmatchcase(path, pattern) for pattern in patterns)
+    path_parts = path.replace("\\", "/").strip("/").split("/")
+
+    def match_pattern(pattern: str) -> bool:
+        pattern_parts = pattern.replace("\\", "/").strip("/").split("/")
+        memo: dict[tuple[int, int], bool] = {}
+
+        def visit(path_index: int, pattern_index: int) -> bool:
+            key = (path_index, pattern_index)
+            if key in memo:
+                return memo[key]
+            if pattern_index == len(pattern_parts):
+                result = path_index == len(path_parts)
+            elif pattern_parts[pattern_index] == "**":
+                result = visit(path_index, pattern_index + 1) or (
+                    path_index < len(path_parts) and visit(path_index + 1, pattern_index)
+                )
+            else:
+                result = (
+                    path_index < len(path_parts)
+                    and fnmatchcase(path_parts[path_index], pattern_parts[pattern_index])
+                    and visit(path_index + 1, pattern_index + 1)
+                )
+            memo[key] = result
+            return result
+
+        return visit(0, 0)
+
+    return any(match_pattern(pattern) for pattern in patterns)
 
 
 def _ancestors(action_id: str, graph: dict[str, list[str]]) -> set[str]:
@@ -321,10 +376,12 @@ def _validate_source(
     observed = _nonempty_text(source.get("observedAt"), "source.observedAt", errors)
     if observed:
         try:
-            datetime.fromisoformat(observed.replace("Z", "+00:00"))
+            if SOURCE_DATE_TIME.fullmatch(source["observedAt"]) is None:
+                raise ValueError("date-time requires full time and an explicit zone")
+            datetime.fromisoformat(observed.upper().replace("Z", "+00:00"))
         except ValueError:
             errors.append(
-                _issue(MALFORMED_CODE, "source.observedAt", "must be an ISO-8601 date-time")
+                _issue(MALFORMED_CODE, "source.observedAt", "must be a full ISO-8601 date-time with an explicit timezone")
             )
     report_digest = _nonempty_text(
         source.get("reportDigest"), "source.reportDigest", errors
@@ -355,6 +412,79 @@ def _validate_objective_scope(
     forbidden = _path_list(scope.get("forbiddenPaths"), "scope.forbiddenPaths", errors)
     preserve = _path_list(scope.get("preservePaths"), "scope.preservePaths", errors)
     return allowed, forbidden, preserve
+
+
+def _validate_finding_evidence(finding, path, errors):
+    evidence = finding.get("evidence")
+    if not isinstance(evidence, list) or not evidence:
+        errors.append(_issue(MALFORMED_CODE, f"{path}.evidence", "must be a non-empty array"))
+    else:
+        for evidence_index, evidence_candidate in enumerate(evidence):
+            evidence_path = f"{path}.evidence[{evidence_index}]"
+            item = _expect_object(evidence_candidate, evidence_path, errors)
+            _exact_fields(item, evidence_path, {"ref", "observation"}, set(), errors)
+            _nonempty_text(item.get("ref"), f"{evidence_path}.ref", errors)
+            _nonempty_text(item.get("observation"), f"{evidence_path}.observation", errors)
+
+
+
+def _validate_finding_applicability(finding, path, errors):
+    applicability = _expect_object(finding.get("applicability"), f"{path}.applicability", errors)
+    _exact_fields(
+        applicability,
+        f"{path}.applicability",
+        {"requiredSignals", "excludedSignals", "unknownOutcome"},
+        set(),
+        errors,
+    )
+    required_signals = _string_list(
+        applicability.get("requiredSignals"),
+        f"{path}.applicability.requiredSignals",
+        errors,
+        minimum=1,
+    )
+    excluded_signals = _string_list(
+        applicability.get("excludedSignals"),
+        f"{path}.applicability.excludedSignals",
+        errors,
+    )
+    _enum(
+        applicability.get("unknownOutcome"),
+        {"BLOCK", "REPORT"},
+        f"{path}.applicability.unknownOutcome",
+        errors,
+    )
+    return required_signals, excluded_signals
+
+
+def _validate_finding_transition(category, current, required, required_signals, excluded_signals, path, errors):
+    if category == "FALSE_POSITIVE":
+        if current != "FALSE_POSITIVE" or required not in {"REFINE", "SUPPRESS"}:
+            errors.append(
+                _issue(
+                    MALFORMED_CODE,
+                    f"{path}.diagnostic",
+                    "FALSE_POSITIVE requires current=FALSE_POSITIVE and required=REFINE|SUPPRESS",
+                )
+            )
+        if not required_signals or not excluded_signals:
+            errors.append(
+                _issue(
+                    MALFORMED_CODE,
+                    f"{path}.applicability",
+                    "FALSE_POSITIVE requires both positive and excluded signals",
+                )
+            )
+    if category in {"SILENT_OMISSION", "MISSING_INVENTORY"} and (
+        current != "MISSING" or required != "EMIT"
+    ):
+        errors.append(
+            _issue(
+                MALFORMED_CODE,
+                f"{path}.diagnostic",
+                f"{category} requires current=MISSING and required=EMIT",
+            )
+        )
 
 
 def _validate_findings(
@@ -401,42 +531,9 @@ def _validate_findings(
         current = _enum(diagnostic.get("current"), DIAGNOSTIC_STATES, f"{path}.diagnostic.current", errors)
         required = _enum(diagnostic.get("required"), DIAGNOSTIC_OUTCOMES, f"{path}.diagnostic.required", errors)
 
-        evidence = finding.get("evidence")
-        if not isinstance(evidence, list) or not evidence:
-            errors.append(_issue(MALFORMED_CODE, f"{path}.evidence", "must be a non-empty array"))
-        else:
-            for evidence_index, evidence_candidate in enumerate(evidence):
-                evidence_path = f"{path}.evidence[{evidence_index}]"
-                item = _expect_object(evidence_candidate, evidence_path, errors)
-                _exact_fields(item, evidence_path, {"ref", "observation"}, set(), errors)
-                _nonempty_text(item.get("ref"), f"{evidence_path}.ref", errors)
-                _nonempty_text(item.get("observation"), f"{evidence_path}.observation", errors)
+        _validate_finding_evidence(finding, path, errors)
 
-        applicability = _expect_object(finding.get("applicability"), f"{path}.applicability", errors)
-        _exact_fields(
-            applicability,
-            f"{path}.applicability",
-            {"requiredSignals", "excludedSignals", "unknownOutcome"},
-            set(),
-            errors,
-        )
-        required_signals = _string_list(
-            applicability.get("requiredSignals"),
-            f"{path}.applicability.requiredSignals",
-            errors,
-            minimum=1,
-        )
-        excluded_signals = _string_list(
-            applicability.get("excludedSignals"),
-            f"{path}.applicability.excludedSignals",
-            errors,
-        )
-        _enum(
-            applicability.get("unknownOutcome"),
-            {"BLOCK", "REPORT"},
-            f"{path}.applicability.unknownOutcome",
-            errors,
-        )
+        required_signals, excluded_signals = _validate_finding_applicability(finding, path, errors)
         _nonempty_text(finding.get("desiredOutcome"), f"{path}.desiredOutcome", errors)
         _path_list(finding.get("affectedPaths"), f"{path}.affectedPaths", errors, minimum=1)
         _string_list(finding.get("dependsOn"), f"{path}.dependsOn", errors)
@@ -447,35 +544,11 @@ def _validate_findings(
             minimum=1,
         )
 
-        if category == "FALSE_POSITIVE":
-            if current != "FALSE_POSITIVE" or required not in {"REFINE", "SUPPRESS"}:
-                errors.append(
-                    _issue(
-                        MALFORMED_CODE,
-                        f"{path}.diagnostic",
-                        "FALSE_POSITIVE requires current=FALSE_POSITIVE and required=REFINE|SUPPRESS",
-                    )
-                )
-            if not required_signals or not excluded_signals:
-                errors.append(
-                    _issue(
-                        MALFORMED_CODE,
-                        f"{path}.applicability",
-                        "FALSE_POSITIVE requires both positive and excluded signals",
-                    )
-                )
-        if category in {"SILENT_OMISSION", "MISSING_INVENTORY"} and (
-            current != "MISSING" or required != "EMIT"
-        ):
-            errors.append(
-                _issue(
-                    MALFORMED_CODE,
-                    f"{path}.diagnostic",
-                    f"{category} requires current=MISSING and required=EMIT",
-                )
-            )
+        _validate_finding_transition(category, current, required, required_signals, excluded_signals, path, errors)
         if finding_id and code:
-            findings.append(finding)
+            findings.append(_cross_check_record(
+                finding, ("affectedPaths", "dependsOn", "acceptanceCriteria"), ("evidence",)
+            ))
     finding_by_id = {item["id"]: item for item in findings}
     graph: dict[str, list[str]] = {}
     for index, finding in enumerate(findings):
@@ -531,8 +604,141 @@ def _validate_verifications(
             errors.append(_issue(MALFORMED_CODE, f"{path}.deterministic", "must be boolean"))
         _string_list(item.get("covers"), f"{path}.covers", errors, minimum=1)
         if verification_id:
-            result.append(item)
+            result.append(_cross_check_record(item, ("covers",)))
     return result, {item["id"]: item for item in result}
+
+
+def _validate_action_verifications(verification_ids, verification_by_id, action_id, finding_ids, path, errors):
+    verification_coverage: set[str] = set()
+    for verification_id in verification_ids:
+        verification = verification_by_id.get(verification_id)
+        if verification is None:
+            errors.append(
+                _issue(
+                    MALFORMED_CODE,
+                    f"{path}.verificationIds",
+                    f"unknown verification: {verification_id}",
+                )
+            )
+        elif verification.get("deterministic") is not True:
+            errors.append(
+                _issue(
+                    MALFORMED_CODE,
+                    f"{path}.verificationIds",
+                    f"action requires deterministic verification: {verification_id}",
+                )
+            )
+        else:
+            verification_coverage.update(verification.get("covers", []))
+    missing_coverage = sorted(
+        {action_id, *finding_ids} - verification_coverage
+    )
+    if missing_coverage:
+        errors.append(
+            _issue(
+                MALFORMED_CODE,
+                f"{path}.verificationIds",
+                "selected verifications do not cover: "
+                + ", ".join(missing_coverage),
+            )
+        )
+
+
+def _validate_action_paths(paths, allowed, forbidden, path, errors):
+    for action_path in paths:
+        if action_path == "unresolved:agent":
+            continue
+        if not _matches(action_path, allowed):
+            errors.append(
+                _issue(
+                    MALFORMED_CODE,
+                    f"{path}.paths",
+                    f"path is outside scope.allowedPaths: {action_path}",
+                )
+            )
+        if _matches(action_path, forbidden):
+            errors.append(
+                _issue(
+                    MALFORMED_CODE,
+                    f"{path}.paths",
+                    f"path matches scope.forbiddenPaths: {action_path}",
+                )
+            )
+
+
+def _validate_action_risk(level, authorization, automation, finding_ids, finding_by_id, operation, preserves_user_data, path, errors):
+    if level == "DESTRUCTIVE" and (
+        authorization != "EXPLICIT_HUMAN" or automation != "PROHIBITED"
+    ):
+        errors.append(
+            _issue(
+                MALFORMED_CODE,
+                f"{path}.risk",
+                "DESTRUCTIVE action requires EXPLICIT_HUMAN and PROHIBITED automation",
+            )
+        )
+    state_risk = any(
+        finding_by_id.get(finding_id, {}).get("category") == "STATE_RISK"
+        for finding_id in finding_ids
+    )
+    if state_risk and (
+        operation != "PRESERVE"
+        or automation != "PROHIBITED"
+        or preserves_user_data is not True
+    ):
+        errors.append(
+            _issue(
+                MALFORMED_CODE,
+                f"{path}.risk",
+                "STATE_RISK requires a PRESERVE action with prohibited automation and preserved user data",
+            )
+        )
+
+
+def _validate_action_dependencies(actions, finding_by_id, errors):
+    action_ids = {item["id"] for item in actions}
+    graph: dict[str, list[str]] = {}
+    for index, action in enumerate(actions):
+        dependencies = action.get("dependsOn", [])
+        graph[action["id"]] = dependencies if isinstance(dependencies, list) else []
+        for dependency in graph[action["id"]]:
+            if dependency not in action_ids:
+                errors.append(
+                    _issue(
+                        MALFORMED_CODE,
+                        f"actions[{index}].dependsOn",
+                        f"unknown action dependency: {dependency}",
+                    )
+                )
+    for cycle in _cycles(graph):
+        errors.append(
+            _issue(MALFORMED_CODE, "actions", f"dependency cycle: {' -> '.join(cycle)}")
+        )
+
+    blocking_actions = {
+        action["id"]
+        for action in actions
+        if action.get("operation") != "RELEASE"
+        and any(
+            finding_by_id.get(finding_id, {}).get("priority") in {"P0", "P1"}
+            and finding_by_id.get(finding_id, {}).get("status") != "DEFERRED"
+            for finding_id in action.get("findingIds", [])
+        )
+    }
+    for index, action in enumerate(actions):
+        if action.get("operation") != "RELEASE":
+            continue
+        missing = sorted(blocking_actions - _ancestors(action["id"], graph))
+        if missing:
+            errors.append(
+                _issue(
+                    MALFORMED_CODE,
+                    f"actions[{index}].dependsOn",
+                    "RELEASE must depend transitively on P0/P1 repair actions: "
+                    + ", ".join(missing),
+                )
+            )
+    return graph
 
 
 def _validate_actions(
@@ -606,84 +812,9 @@ def _validate_actions(
                 errors.append(
                     _issue(MALFORMED_CODE, f"{path}.findingIds", f"unknown finding: {finding_id}")
                 )
-        verification_coverage: set[str] = set()
-        for verification_id in verification_ids:
-            verification = verification_by_id.get(verification_id)
-            if verification is None:
-                errors.append(
-                    _issue(
-                        MALFORMED_CODE,
-                        f"{path}.verificationIds",
-                        f"unknown verification: {verification_id}",
-                    )
-                )
-            elif verification.get("deterministic") is not True:
-                errors.append(
-                    _issue(
-                        MALFORMED_CODE,
-                        f"{path}.verificationIds",
-                        f"action requires deterministic verification: {verification_id}",
-                    )
-                )
-            else:
-                verification_coverage.update(verification.get("covers", []))
-        missing_coverage = sorted(
-            {action_id, *finding_ids} - verification_coverage
-        )
-        if missing_coverage:
-            errors.append(
-                _issue(
-                    MALFORMED_CODE,
-                    f"{path}.verificationIds",
-                    "selected verifications do not cover: "
-                    + ", ".join(missing_coverage),
-                )
-            )
-        for action_path in paths:
-            if action_path == "unresolved:agent":
-                continue
-            if not _matches(action_path, allowed):
-                errors.append(
-                    _issue(
-                        MALFORMED_CODE,
-                        f"{path}.paths",
-                        f"path is outside scope.allowedPaths: {action_path}",
-                    )
-                )
-            if _matches(action_path, forbidden):
-                errors.append(
-                    _issue(
-                        MALFORMED_CODE,
-                        f"{path}.paths",
-                        f"path matches scope.forbiddenPaths: {action_path}",
-                    )
-                )
-        if level == "DESTRUCTIVE" and (
-            authorization != "EXPLICIT_HUMAN" or automation != "PROHIBITED"
-        ):
-            errors.append(
-                _issue(
-                    MALFORMED_CODE,
-                    f"{path}.risk",
-                    "DESTRUCTIVE action requires EXPLICIT_HUMAN and PROHIBITED automation",
-                )
-            )
-        state_risk = any(
-            finding_by_id.get(finding_id, {}).get("category") == "STATE_RISK"
-            for finding_id in finding_ids
-        )
-        if state_risk and (
-            operation != "PRESERVE"
-            or automation != "PROHIBITED"
-            or preserves_user_data is not True
-        ):
-            errors.append(
-                _issue(
-                    MALFORMED_CODE,
-                    f"{path}.risk",
-                    "STATE_RISK requires a PRESERVE action with prohibited automation and preserved user data",
-                )
-            )
+        _validate_action_verifications(verification_ids, verification_by_id, action_id, finding_ids, path, errors)
+        _validate_action_paths(paths, allowed, forbidden, path, errors)
+        _validate_action_risk(level, authorization, automation, finding_ids, finding_by_id, operation, preserves_user_data, path, errors)
         if operation == "PRESERVE" and preserve and not any(
             _matches(action_path, preserve)
             for action_path in paths
@@ -697,51 +828,129 @@ def _validate_actions(
                 )
             )
         if action_id:
-            actions.append(item)
+            actions.append(_cross_check_record(
+                item, ("paths", "dependsOn", "findingIds", "verificationIds")
+            ))
 
-    action_ids = {item["id"] for item in actions}
-    graph: dict[str, list[str]] = {}
-    for index, action in enumerate(actions):
-        dependencies = action.get("dependsOn", [])
-        graph[action["id"]] = dependencies if isinstance(dependencies, list) else []
-        for dependency in graph[action["id"]]:
-            if dependency not in action_ids:
+    graph = _validate_action_dependencies(actions, finding_by_id, errors)
+    return actions, graph
+
+
+def _validate_planning_guidance(document, action_graph, errors):
+    guidance = _expect_object(document.get("llmGuidance"), "llmGuidance", errors)
+    _exact_fields(
+        guidance,
+        "llmGuidance",
+        {"role", "mustPreserve", "forbiddenAssumptions", "planningOrder", "openQuestions"},
+        set(),
+        errors,
+    )
+    _nonempty_text(guidance.get("role"), "llmGuidance.role", errors)
+    _string_list(guidance.get("mustPreserve"), "llmGuidance.mustPreserve", errors, minimum=1)
+    _string_list(
+        guidance.get("forbiddenAssumptions"),
+        "llmGuidance.forbiddenAssumptions",
+        errors,
+        minimum=1,
+    )
+    planning_order = _string_list(
+        guidance.get("planningOrder"), "llmGuidance.planningOrder", errors, minimum=1
+    )
+    _string_list(guidance.get("openQuestions"), "llmGuidance.openQuestions", errors)
+    if set(planning_order) != set(action_graph) or len(planning_order) != len(set(planning_order)):
+        errors.append(
+            _issue(
+                MALFORMED_CODE,
+                "llmGuidance.planningOrder",
+                "must contain every action id exactly once",
+            )
+        )
+    position = {action_id: index for index, action_id in enumerate(planning_order)}
+    for action_id, dependencies in action_graph.items():
+        for dependency in dependencies:
+            if position.get(dependency, -1) >= position.get(action_id, -1):
                 errors.append(
                     _issue(
                         MALFORMED_CODE,
-                        f"actions[{index}].dependsOn",
-                        f"unknown action dependency: {dependency}",
+                        "llmGuidance.planningOrder",
+                        f"dependency order violated: {dependency} before {action_id}",
                     )
                 )
-    for cycle in _cycles(graph):
+
+
+
+def _validate_todo2code_contract(document, errors):
+    todo2code = _expect_object(document.get("todo2code"), "todo2code", errors)
+    _exact_fields(
+        todo2code,
+        "todo2code",
+        {"enabled", "taskPath", "todoPath", "planSchema", "requiredDiagnosticCodes"},
+        set(),
+        errors,
+    )
+    if not isinstance(todo2code.get("enabled"), bool):
+        errors.append(_issue(MALFORMED_CODE, "todo2code.enabled", "must be boolean"))
+    _path_list([todo2code.get("taskPath")], "todo2code.taskPath", errors, minimum=1)
+    _path_list([todo2code.get("todoPath")], "todo2code.todoPath", errors, minimum=1)
+    if todo2code.get("planSchema") != T2C_PLAN_SCHEMA:
         errors.append(
-            _issue(MALFORMED_CODE, "actions", f"dependency cycle: {' -> '.join(cycle)}")
+            _issue(MALFORMED_CODE, "todo2code.planSchema", f"must be {T2C_PLAN_SCHEMA}")
+        )
+    diagnostic_codes = _string_list(
+        todo2code.get("requiredDiagnosticCodes"),
+        "todo2code.requiredDiagnosticCodes",
+        errors,
+        minimum=1,
+    )
+    missing_diagnostic_codes = sorted(
+        REQUIRED_T2C_DIAGNOSTIC_CODES - set(diagnostic_codes)
+    )
+    unknown_diagnostic_codes = sorted(
+        set(diagnostic_codes) - REQUIRED_T2C_DIAGNOSTIC_CODES
+    )
+    if missing_diagnostic_codes:
+        errors.append(
+            _issue(
+                MALFORMED_CODE,
+                "todo2code.requiredDiagnosticCodes",
+                "missing required consistency diagnostics: "
+                + ", ".join(missing_diagnostic_codes),
+            )
+        )
+    if unknown_diagnostic_codes:
+        errors.append(
+            _issue(
+                MALFORMED_CODE,
+                "todo2code.requiredDiagnosticCodes",
+                "unsupported consistency diagnostics: "
+                + ", ".join(unknown_diagnostic_codes),
+            )
         )
 
-    blocking_actions = {
-        action["id"]
-        for action in actions
-        if action.get("operation") != "RELEASE"
-        and any(
-            finding_by_id.get(finding_id, {}).get("priority") in {"P0", "P1"}
-            and finding_by_id.get(finding_id, {}).get("status") != "DEFERRED"
-            for finding_id in action.get("findingIds", [])
-        )
-    }
-    for index, action in enumerate(actions):
-        if action.get("operation") != "RELEASE":
-            continue
-        missing = sorted(blocking_actions - _ancestors(action["id"], graph))
-        if missing:
-            errors.append(
-                _issue(
-                    MALFORMED_CODE,
-                    f"actions[{index}].dependsOn",
-                    "RELEASE must depend transitively on P0/P1 repair actions: "
-                    + ", ".join(missing),
+
+def _validate_finding_criteria(criteria, finding_by_id, errors):
+    criterion_ids = {item["id"] for item in criteria}
+    for finding_id, finding in finding_by_id.items():
+        for criterion_id in finding.get("acceptanceCriteria", []):
+            if criterion_id not in criterion_ids:
+                errors.append(
+                    _issue(
+                        MALFORMED_CODE,
+                        f"finding:{finding_id}.acceptanceCriteria",
+                        f"unknown acceptance criterion: {criterion_id}",
+                    )
                 )
-            )
-    return actions, graph
+            elif finding_id not in next(
+                item["findingIds"] for item in criteria if item["id"] == criterion_id
+            ):
+                errors.append(
+                    _issue(
+                        MALFORMED_CODE,
+                        f"finding:{finding_id}.acceptanceCriteria",
+                        f"criterion does not bind this finding: {criterion_id}",
+                    )
+                )
+
 
 
 def _validate_criteria_guidance_t2c(
@@ -810,116 +1019,11 @@ def _validate_criteria_guidance_t2c(
                     )
                 )
             if criterion_id:
-                criteria.append(item)
+                criteria.append(_cross_check_record(item, ("findingIds", "verificationIds")))
 
-    criterion_ids = {item["id"] for item in criteria}
-    for finding_id, finding in finding_by_id.items():
-        for criterion_id in finding.get("acceptanceCriteria", []):
-            if criterion_id not in criterion_ids:
-                errors.append(
-                    _issue(
-                        MALFORMED_CODE,
-                        f"finding:{finding_id}.acceptanceCriteria",
-                        f"unknown acceptance criterion: {criterion_id}",
-                    )
-                )
-            elif finding_id not in next(
-                item["findingIds"] for item in criteria if item["id"] == criterion_id
-            ):
-                errors.append(
-                    _issue(
-                        MALFORMED_CODE,
-                        f"finding:{finding_id}.acceptanceCriteria",
-                        f"criterion does not bind this finding: {criterion_id}",
-                    )
-                )
-
-    guidance = _expect_object(document.get("llmGuidance"), "llmGuidance", errors)
-    _exact_fields(
-        guidance,
-        "llmGuidance",
-        {"role", "mustPreserve", "forbiddenAssumptions", "planningOrder", "openQuestions"},
-        set(),
-        errors,
-    )
-    _nonempty_text(guidance.get("role"), "llmGuidance.role", errors)
-    _string_list(guidance.get("mustPreserve"), "llmGuidance.mustPreserve", errors, minimum=1)
-    _string_list(
-        guidance.get("forbiddenAssumptions"),
-        "llmGuidance.forbiddenAssumptions",
-        errors,
-        minimum=1,
-    )
-    planning_order = _string_list(
-        guidance.get("planningOrder"), "llmGuidance.planningOrder", errors, minimum=1
-    )
-    _string_list(guidance.get("openQuestions"), "llmGuidance.openQuestions", errors)
-    if set(planning_order) != set(action_graph):
-        errors.append(
-            _issue(
-                MALFORMED_CODE,
-                "llmGuidance.planningOrder",
-                "must contain every action id exactly once",
-            )
-        )
-    position = {action_id: index for index, action_id in enumerate(planning_order)}
-    for action_id, dependencies in action_graph.items():
-        for dependency in dependencies:
-            if position.get(dependency, -1) >= position.get(action_id, -1):
-                errors.append(
-                    _issue(
-                        MALFORMED_CODE,
-                        "llmGuidance.planningOrder",
-                        f"dependency order violated: {dependency} before {action_id}",
-                    )
-                )
-
-    todo2code = _expect_object(document.get("todo2code"), "todo2code", errors)
-    _exact_fields(
-        todo2code,
-        "todo2code",
-        {"enabled", "taskPath", "todoPath", "planSchema", "requiredDiagnosticCodes"},
-        set(),
-        errors,
-    )
-    if not isinstance(todo2code.get("enabled"), bool):
-        errors.append(_issue(MALFORMED_CODE, "todo2code.enabled", "must be boolean"))
-    _path_list([todo2code.get("taskPath")], "todo2code.taskPath", errors, minimum=1)
-    _path_list([todo2code.get("todoPath")], "todo2code.todoPath", errors, minimum=1)
-    if todo2code.get("planSchema") != T2C_PLAN_SCHEMA:
-        errors.append(
-            _issue(MALFORMED_CODE, "todo2code.planSchema", f"must be {T2C_PLAN_SCHEMA}")
-        )
-    diagnostic_codes = _string_list(
-        todo2code.get("requiredDiagnosticCodes"),
-        "todo2code.requiredDiagnosticCodes",
-        errors,
-        minimum=1,
-    )
-    missing_diagnostic_codes = sorted(
-        REQUIRED_T2C_DIAGNOSTIC_CODES - set(diagnostic_codes)
-    )
-    unknown_diagnostic_codes = sorted(
-        set(diagnostic_codes) - REQUIRED_T2C_DIAGNOSTIC_CODES
-    )
-    if missing_diagnostic_codes:
-        errors.append(
-            _issue(
-                MALFORMED_CODE,
-                "todo2code.requiredDiagnosticCodes",
-                "missing required consistency diagnostics: "
-                + ", ".join(missing_diagnostic_codes),
-            )
-        )
-    if unknown_diagnostic_codes:
-        errors.append(
-            _issue(
-                MALFORMED_CODE,
-                "todo2code.requiredDiagnosticCodes",
-                "unsupported consistency diagnostics: "
-                + ", ".join(unknown_diagnostic_codes),
-            )
-        )
+    _validate_finding_criteria(criteria, finding_by_id, errors)
+    _validate_planning_guidance(document, action_graph, errors)
+    _validate_todo2code_contract(document, errors)
 
 
 def _validate_analysis(
@@ -1008,6 +1112,70 @@ def _validate_analysis(
             _nonempty_text(item.get("llmHint"), f"{path}.llmHint", errors)
 
 
+def _validate_finding_paths(findings, allowed, forbidden, errors):
+    for index, finding in enumerate(findings):
+        finding_id = finding.get("id") if isinstance(finding, dict) else None
+        id_str = str(finding_id) if finding_id is not None else str(index)
+        for affected_path in finding.get("affectedPaths", []) if isinstance(finding, dict) else []:
+            if affected_path == "unresolved:agent":
+                continue
+            if not _matches(affected_path, allowed):
+                errors.append(
+                    _issue(
+                        MALFORMED_CODE,
+                        f"finding:{id_str}.affectedPaths",
+                        f"path is outside scope.allowedPaths: {affected_path}",
+                    )
+                )
+            if _matches(affected_path, forbidden):
+                errors.append(
+                    _issue(
+                        MALFORMED_CODE,
+                        f"finding:{id_str}.affectedPaths",
+                        f"path matches scope.forbiddenPaths: {affected_path}",
+                    )
+                )
+
+
+def _validate_unresolved_paths(document, status, owner_route, allowed, findings, actions, errors, warnings):
+    unresolved_paths: list[str] = []
+    source = document.get("source")
+    if (
+        status in {"READY", "ANALYZED"}
+        and isinstance(source, dict)
+        and source.get("reportDigest") == "unresolved:agent"
+    ):
+        unresolved_paths.append("source.reportDigest")
+    if owner_route in {"unresolved:human", "unresolved:agent"}:
+        unresolved_paths.append("ownerRoute")
+    for path in allowed:
+        if path == "unresolved:agent":
+            unresolved_paths.append("scope.allowedPaths")
+    for index, finding in enumerate(findings):
+        if not isinstance(finding, dict):
+            continue
+        finding_id = finding.get("id")
+        id_str = str(finding_id) if finding_id is not None else str(index)
+        if "unresolved:agent" in finding.get("affectedPaths", []):
+            unresolved_paths.append(f"finding:{id_str}.affectedPaths")
+        if any(isinstance(item, dict) and item.get("ref") == "unresolved:agent" for item in finding.get("evidence", [])):
+            unresolved_paths.append(f"finding:{id_str}.evidence")
+    for action in actions:
+        if "unresolved:agent" in action.get("paths", []):
+            unresolved_paths.append(f"action:{action['id']}.paths")
+    if unresolved_paths:
+        target = errors if status in {"READY", "ANALYZED"} else warnings
+        for path in unresolved_paths:
+            target.append(
+                _issue(
+                    MALFORMED_CODE,
+                    path,
+                    "unresolved path is allowed only while status=DRAFT",
+                )
+            )
+
+
+
 def validate_document(document: dict[str, Any]) -> dict[str, Any]:
     errors: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []
@@ -1044,26 +1212,7 @@ def validate_document(document: dict[str, Any]) -> dict[str, Any]:
     _validate_source(document, errors, warnings)
     allowed, forbidden, preserve = _validate_objective_scope(document, errors)
     findings, finding_by_id = _validate_findings(document, errors)
-    for finding in findings:
-        for affected_path in finding.get("affectedPaths", []):
-            if affected_path == "unresolved:agent":
-                continue
-            if not _matches(affected_path, allowed):
-                errors.append(
-                    _issue(
-                        MALFORMED_CODE,
-                        f"finding:{finding['id']}.affectedPaths",
-                        f"path is outside scope.allowedPaths: {affected_path}",
-                    )
-                )
-            if _matches(affected_path, forbidden):
-                errors.append(
-                    _issue(
-                        MALFORMED_CODE,
-                        f"finding:{finding['id']}.affectedPaths",
-                        f"path matches scope.forbiddenPaths: {affected_path}",
-                    )
-                )
+    _validate_finding_paths(findings, allowed, forbidden, errors)
     verifications, verification_by_id = _validate_verifications(document, errors)
     actions, action_graph = _validate_actions(
         document,
@@ -1080,11 +1229,16 @@ def validate_document(document: dict[str, Any]) -> dict[str, Any]:
         for finding_id in action.get("findingIds", [])
     }
     for finding in findings:
-        if finding.get("status") != "DEFERRED" and finding["id"] not in action_finding_ids:
+        if not isinstance(finding, dict):
+            continue
+        fid = finding.get("id")
+        if not fid:
+            continue
+        if finding.get("status") != "DEFERRED" and fid not in action_finding_ids:
             errors.append(
                 _issue(
                     MALFORMED_CODE,
-                    f"finding:{finding['id']}",
+                    f"finding:{fid}",
                     "active finding must be resolved by at least one action",
                 )
             )
@@ -1093,37 +1247,8 @@ def validate_document(document: dict[str, Any]) -> dict[str, Any]:
     )
     _validate_analysis(document, errors)
 
-    unresolved_paths: list[str] = []
-    if (
-        status in {"READY", "ANALYZED"}
-        and document.get("source", {}).get("reportDigest") == "unresolved:agent"
-    ):
-        unresolved_paths.append("source.reportDigest")
-    if owner_route in {"unresolved:human", "unresolved:agent"}:
-        unresolved_paths.append("ownerRoute")
-    for path in allowed:
-        if path == "unresolved:agent":
-            unresolved_paths.append("scope.allowedPaths")
-    for finding in findings:
-        if "unresolved:agent" in finding.get("affectedPaths", []):
-            unresolved_paths.append(f"finding:{finding['id']}.affectedPaths")
-        if any(item.get("ref") == "unresolved:agent" for item in finding.get("evidence", [])):
-            unresolved_paths.append(f"finding:{finding['id']}.evidence")
-    for action in actions:
-        if "unresolved:agent" in action.get("paths", []):
-            unresolved_paths.append(f"action:{action['id']}.paths")
-    if unresolved_paths:
-        target = errors if status in {"READY", "ANALYZED"} else warnings
-        for path in unresolved_paths:
-            target.append(
-                _issue(
-                    MALFORMED_CODE,
-                    path,
-                    "unresolved path is allowed only while status=DRAFT",
-                )
-            )
-
-    finding_ids = {item["id"] for item in findings}
+    _validate_unresolved_paths(document, status, owner_route, allowed, findings, actions, errors, warnings)
+    finding_ids = {item["id"] for item in findings if isinstance(item, dict) and "id" in item}
     action_ids = {item["id"] for item in actions}
     for verification in verifications:
         for covered in verification.get("covers", []):
@@ -1277,30 +1402,7 @@ def _projection_headings(document: dict[str, Any], digest: str) -> list[str]:
     return lines
 
 
-def render_llm(document: dict[str, Any]) -> str:
-    report = _require_valid(document, ready=True)
-    criteria = _criterion_map(document)
-    lines = [
-        f"# Remediation planning brief: {document['intentId']}",
-        "",
-        f"- Ticket: `{document['ticket']}`",
-        f"- Repository: `{document['repository']}`",
-        f"- Owner route: `{document['ownerRoute']}`",
-        f"- Status: `{document['status']}`",
-        f"- Intent digest: `{report['intentDigest']}`",
-        "- Authority: accepted intent and deterministic governance; LLM/todo2code are advisory.",
-        "",
-        "## Objective",
-        "",
-        document["objective"]["outcome"],
-        "",
-        "### Non-goals",
-        "",
-    ]
-    lines.extend(f"- {item}" for item in document["objective"]["nonGoals"])
-    lines.extend(["", "### Constraints", ""])
-    lines.extend(f"- {item}" for item in document["objective"]["constraints"])
-    lines.extend(["", "## Findings", ""])
+def _render_findings(document, criteria, lines):
     for finding in document["findings"]:
         diagnostic = finding["diagnostic"]
         lines.extend(
@@ -1329,6 +1431,33 @@ def render_llm(document: dict[str, Any]) -> str:
             if criterion_id in criteria
         )
         lines.append("")
+
+
+def render_llm(document: dict[str, Any]) -> str:
+    report = _require_valid(document, ready=True)
+    criteria = _criterion_map(document)
+    lines = [
+        f"# Remediation planning brief: {document['intentId']}",
+        "",
+        f"- Ticket: `{document['ticket']}`",
+        f"- Repository: `{document['repository']}`",
+        f"- Owner route: `{document['ownerRoute']}`",
+        f"- Status: `{document['status']}`",
+        f"- Intent digest: `{report['intentDigest']}`",
+        "- Authority: accepted intent and deterministic governance; LLM/todo2code are advisory.",
+        "",
+        "## Objective",
+        "",
+        document["objective"]["outcome"],
+        "",
+        "### Non-goals",
+        "",
+    ]
+    lines.extend(f"- {item}" for item in document["objective"]["nonGoals"])
+    lines.extend(["", "### Constraints", ""])
+    lines.extend(f"- {item}" for item in document["objective"]["constraints"])
+    lines.extend(["", "## Findings", ""])
+    _render_findings(document, criteria, lines)
     lines.extend(["## Required planning order", ""])
     actions = {item["id"]: item for item in document["actions"]}
     for index, action_id in enumerate(document["llmGuidance"]["planningOrder"], start=1):
@@ -1509,45 +1638,7 @@ def _projection_record_ids(
     return set().union(*ids_by_path.values())
 
 
-def analyze_todo2code(
-    document: dict[str, Any],
-    graph: dict[str, Any],
-    diagnostics: dict[str, Any],
-    plans: dict[str, Any],
-) -> tuple[dict[str, Any], bool]:
-    _require_valid(document, ready=True)
-    projection_record_ids = _projection_record_ids(document, graph)
-    if diagnostics.get("schemaVersion") != T2C_DIAGNOSTICS_SCHEMA or not isinstance(
-        diagnostics.get("diagnostics"), list
-    ):
-        raise ValueError(f"diagnostics must use {T2C_DIAGNOSTICS_SCHEMA}")
-    if plans.get("schemaVersion") != T2C_PLAN_SET_SCHEMA or not isinstance(
-        plans.get("plans"), list
-    ):
-        raise ValueError(f"plans must use {T2C_PLAN_SET_SCHEMA}")
-    all_plan_items = [item for item in plans["plans"] if isinstance(item, dict)]
-    for index, plan in enumerate(all_plan_items):
-        if plan.get("schemaVersion") != T2C_PLAN_SCHEMA:
-            raise ValueError(f"plans[{index}] must use {T2C_PLAN_SCHEMA}")
-    plan_items = [
-        plan
-        for plan in all_plan_items
-        if _record_ids(
-            plan.get("evidence", {}).get("recordIds")
-            if isinstance(plan.get("evidence"), dict)
-            else None
-        )
-        & projection_record_ids
-    ]
-
-    scope = document["scope"]
-    allowed = scope["allowedPaths"]
-    forbidden = scope["forbiddenPaths"]
-    finding_by_id = {item["id"]: item for item in document["findings"]}
-    action_by_id = {item["id"]: item for item in document["actions"]}
-    plan_corpora = {str(plan.get("id", f"plan-{index}")): _plan_corpus(plan) for index, plan in enumerate(plan_items)}
-    findings: list[dict[str, Any]] = []
-
+def _analyze_plan_scope(plan_items, allowed, forbidden, findings):
     for plan in plan_items:
         plan_id = str(plan.get("id", "unknown-plan"))
         for path in _plan_paths(plan):
@@ -1567,23 +1658,21 @@ def analyze_todo2code(
                 if not isinstance(change, dict) or change.get("action") != "delete":
                     continue
                 path = str(change.get("path", ""))
-                authorized = any(
-                    path in action.get("paths", [])
-                    and action.get("risk", {}).get("level") == "DESTRUCTIVE"
-                    and action.get("risk", {}).get("authorization") == "EXPLICIT_HUMAN"
-                    for action in action_by_id.values()
-                )
-                if not authorized:
-                    findings.append(
-                        _analysis_finding(
-                            "T2C_UNAUTHORIZED_DELETION",
-                            "BLOCKING",
-                            f"todo2code proposes deletion without explicit-human destructive authorization: {path}",
-                            [plan_id, path],
-                            "Replace deletion with preservation/read-only triage or request explicit human authority in a fresh intent.",
-                        )
+                # The closed remediation DSL has no typed file-delete operation.
+                # Risk/authorization labels do not define additional effects.
+                findings.append(
+                    _analysis_finding(
+                        "T2C_UNAUTHORIZED_DELETION",
+                        "BLOCKING",
+                        f"todo2code proposes file deletion unsupported by the remediation DSL: {path}",
+                        [plan_id, path],
+                        "Preserve the file or use read-only triage. File deletion requires a separately supported typed operation and bounded authority; risk metadata alone cannot grant it.",
                     )
+                )
 
+
+
+def _analyze_finding_coverage(finding_by_id, plan_corpora, plan_items, findings):
     for finding_id, finding in finding_by_id.items():
         if finding.get("status") == "DEFERRED":
             continue
@@ -1624,19 +1713,9 @@ def analyze_todo2code(
                     )
                 )
 
-    all_plan_text = "\n".join(plan_corpora.values())
-    for criterion in document["acceptanceCriteria"]:
-        if criterion["id"].lower() not in all_plan_text and criterion["statement"].lower() not in all_plan_text:
-            findings.append(
-                _analysis_finding(
-                    "T2C_CRITERION_GAP",
-                    "REVIEW",
-                    f"todo2code plans do not preserve acceptance criterion {criterion['id']}",
-                    [criterion["id"]],
-                    f"Add `{criterion['id']}` and its deterministic verification to the implementation plan.",
-                )
-            )
 
+
+def _analyze_diagnostics(diagnostics, projection_record_ids, findings):
     for diagnostic in diagnostics["diagnostics"]:
         if not isinstance(diagnostic, dict):
             continue
@@ -1667,6 +1746,71 @@ def analyze_todo2code(
                 )
             )
 
+
+
+def _projected_plan_items(diagnostics, plans, projection_record_ids):
+    if diagnostics.get("schemaVersion") != T2C_DIAGNOSTICS_SCHEMA or not isinstance(
+        diagnostics.get("diagnostics"), list
+    ):
+        raise ValueError(f"diagnostics must use {T2C_DIAGNOSTICS_SCHEMA}")
+    if plans.get("schemaVersion") != T2C_PLAN_SET_SCHEMA or not isinstance(
+        plans.get("plans"), list
+    ):
+        raise ValueError(f"plans must use {T2C_PLAN_SET_SCHEMA}")
+    all_plan_items = [item for item in plans["plans"] if isinstance(item, dict)]
+    for index, plan in enumerate(all_plan_items):
+        if plan.get("schemaVersion") != T2C_PLAN_SCHEMA:
+            raise ValueError(f"plans[{index}] must use {T2C_PLAN_SCHEMA}")
+    plan_items = [
+        plan
+        for plan in all_plan_items
+        if _record_ids(
+            plan.get("evidence", {}).get("recordIds")
+            if isinstance(plan.get("evidence"), dict)
+            else None
+        )
+        & projection_record_ids
+    ]
+
+    return plan_items
+
+
+def _analyze_criterion_coverage(document, plan_corpora, findings):
+    all_plan_text = "\n".join(plan_corpora.values()).lower()
+    for criterion in document["acceptanceCriteria"]:
+        if criterion["id"].lower() not in all_plan_text and criterion["statement"].lower() not in all_plan_text:
+            findings.append(
+                _analysis_finding(
+                    "T2C_CRITERION_GAP",
+                    "REVIEW",
+                    f"todo2code plans do not preserve acceptance criterion {criterion['id']}",
+                    [criterion["id"]],
+                    f"Add `{criterion['id']}` and its deterministic verification to the implementation plan.",
+                )
+            )
+
+
+
+def analyze_todo2code(
+    document: dict[str, Any],
+    graph: dict[str, Any],
+    diagnostics: dict[str, Any],
+    plans: dict[str, Any],
+) -> tuple[dict[str, Any], bool]:
+    _require_valid(document, ready=True)
+    projection_record_ids = _projection_record_ids(document, graph)
+    plan_items = _projected_plan_items(diagnostics, plans, projection_record_ids)
+    scope = document["scope"]
+    allowed = scope["allowedPaths"]
+    forbidden = scope["forbiddenPaths"]
+    finding_by_id = {item["id"]: item for item in document["findings"]}
+    plan_corpora = {str(plan.get("id", f"plan-{index}")): _plan_corpus(plan) for index, plan in enumerate(plan_items)}
+    findings: list[dict[str, Any]] = []
+
+    _analyze_plan_scope(plan_items, allowed, forbidden, findings)
+    _analyze_finding_coverage(finding_by_id, plan_corpora, plan_items, findings)
+    _analyze_criterion_coverage(document, plan_corpora, findings)
+    _analyze_diagnostics(diagnostics, projection_record_ids, findings)
     unique_findings: list[dict[str, Any]] = []
     seen: set[bytes] = set()
     for finding in findings:
@@ -1737,6 +1881,37 @@ def _print_validation(report: dict[str, Any], output_format: str) -> None:
         print(f"{issue['code']}: {issue['path']}: {issue['message']}")
 
 
+def _write_todo2code_projection(document, args):
+    task, todo = render_todo2code(document)
+    if (args.task_out is None) != (args.todo_out is None):
+        raise ProjectionError(
+            "--task-out and --todo-out must be supplied together or omitted together"
+        )
+    task_path, todo_path = (
+        (args.task_out, args.todo_out)
+        if args.task_out is not None
+        else _declared_projection_paths(document, args.root)
+    )
+    _write(task_path, task)
+    _write(todo_path, todo)
+    return 0
+
+
+def _verify_todo2code_command(document, args):
+    report = verify_todo2code(document, args.root)
+    if args.format == "json":
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        state = "PASS" if report["ok"] else "FAIL"
+        print(
+            f"remediation-todo2code-projection: {state}; "
+            f"{len(report['issues'])} issue(s)"
+        )
+        for issue in report["issues"]:
+            print(f"{issue['code']}: {issue['path']}: {issue['message']}")
+    return 0 if report["ok"] else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -1795,32 +1970,9 @@ def main() -> int:
                 print(content, end="")
             return 0
         if args.command == "render-todo2code":
-            task, todo = render_todo2code(document)
-            if (args.task_out is None) != (args.todo_out is None):
-                raise ProjectionError(
-                    "--task-out and --todo-out must be supplied together or omitted together"
-                )
-            task_path, todo_path = (
-                (args.task_out, args.todo_out)
-                if args.task_out is not None
-                else _declared_projection_paths(document, args.root)
-            )
-            _write(task_path, task)
-            _write(todo_path, todo)
-            return 0
+            return _write_todo2code_projection(document, args)
         if args.command == "verify-todo2code":
-            report = verify_todo2code(document, args.root)
-            if args.format == "json":
-                print(json.dumps(report, ensure_ascii=False, indent=2))
-            else:
-                state = "PASS" if report["ok"] else "FAIL"
-                print(
-                    f"remediation-todo2code-projection: {state}; "
-                    f"{len(report['issues'])} issue(s)"
-                )
-                for issue in report["issues"]:
-                    print(f"{issue['code']}: {issue['path']}: {issue['message']}")
-            return 0 if report["ok"] else 1
+            return _verify_todo2code_command(document, args)
         if args.command == "analyze-todo2code":
             result, blocking = analyze_todo2code(
                 document,
