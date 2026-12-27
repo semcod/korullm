@@ -26,7 +26,7 @@
   "conflictsWith": [],
   "integrationTicket": null,
   "delivery": {
-    "acceptedBaseSha": "166341c74a5478cb621005678a94384f1de7f35a",
+    "acceptedBaseSha": "887e95c975ff6e714ee2015f81e6168be4b4336f",
     "targetBranch": "main",
     "outcome": "Install Wellmanifest standard-packs catalog, validator, and baseline standard-adoption manifest in .governance/.",
     "nonGoals": [
