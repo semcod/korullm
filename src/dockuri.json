@@ -1,0 +1,107 @@
+{
+  "schema": "wellmanifest.dockuri/manifest/v1",
+  "app": "semcod-korullm",
+  "version": "1.0.0",
+  "repository": "https://github.com/semcod/korullm",
+  "authority": "catalog_only_no_execution_grant",
+  "grants_execution_authority": false,
+  "operations": [
+    {
+      "id": "list_korullm_strategy_ids",
+      "uri": "proc://semcod-korullm/list-strategy-ids/v1",
+      "description": "List canonical IDs of all registered LLM strategies in korullm.",
+      "effects": [
+        "read"
+      ],
+      "runtimeRef": "src/korullm/strategies/registry.py:list_llm_strategy_ids",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
+    },
+    {
+      "id": "get_korullm_strategy",
+      "uri": "proc://semcod-korullm/get-strategy/v1",
+      "description": "Look up a registered LLM strategy by canonical ID or alias.",
+      "effects": [
+        "read"
+      ],
+      "runtimeRef": "src/korullm/strategies/registry.py:get_llm_strategy",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "strategy_id"
+        ],
+        "properties": {
+          "strategy_id": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    {
+      "id": "resolve_korullm_active_strategy",
+      "uri": "proc://semcod-korullm/resolve-active-strategy/v1",
+      "description": "Resolve the active LLM strategy from the current process environment.",
+      "effects": [
+        "read"
+      ],
+      "runtimeRef": "src/korullm/strategies/registry.py:resolve_active_llm_strategy",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
+    },
+    {
+      "id": "resolve_korullm_strategy_from_env",
+      "uri": "proc://semcod-korullm/resolve-strategy-from-env/v1",
+      "description": "Resolve both the active LLM strategy and environment metadata for profiles.",
+      "effects": [
+        "read"
+      ],
+      "runtimeRef": "src/korullm/strategies/registry.py:resolve_llm_strategy_from_environment",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
+    },
+    {
+      "id": "probe_korullm_subllm_route",
+      "uri": "proc://semcod-korullm/probe-subllm-route/v1",
+      "description": "Check a policy route without exposing credentials or invoking a model.",
+      "effects": [
+        "read"
+      ],
+      "runtimeRef": "src/korullm/subllm.py:probe_subllm_route",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "project",
+          "route_function"
+        ],
+        "properties": {
+          "project": {
+            "type": "string",
+            "minLength": 1
+          },
+          "route_function": {
+            "type": "string",
+            "minLength": 1
+          },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}
