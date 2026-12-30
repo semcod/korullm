@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import json
 import sys
@@ -96,6 +97,46 @@ def test_dockuri_manifest_structure_and_closed_schemas() -> None:
         assert input_schema["type"] == "object"
         assert input_schema["additionalProperties"] is False
         assert isinstance(input_schema["properties"], dict)
+        _assert_closed_schema(op["outputSchema"], f"{op_id}.outputSchema")
+
+
+def _assert_closed_schema(schema: object, path: str) -> None:
+    assert isinstance(schema, dict) and schema, path
+    if "const" in schema:
+        return
+    if "enum" in schema:
+        assert isinstance(schema["enum"], list) and schema["enum"], path
+        return
+    for kw in ("anyOf", "oneOf"):
+        if kw in schema:
+            branches = schema[kw]
+            assert isinstance(branches, list) and branches, path
+            for idx, branch in enumerate(branches):
+                _assert_closed_schema(branch, f"{path}.{kw}[{idx}]")
+            return
+    schema_type = schema.get("type")
+    if isinstance(schema_type, list):
+        assert schema_type and all(isinstance(item, str) and item for item in schema_type), path
+        return
+    assert isinstance(schema_type, str), path
+    if schema_type == "object":
+        additional = schema.get("additionalProperties")
+        assert additional is not None and additional is not True, path
+        if "properties" in schema:
+            assert additional is False, path
+            for key, value in schema["properties"].items():
+                _assert_closed_schema(value, f"{path}.properties.{key}")
+        else:
+            _assert_closed_schema(additional, f"{path}.additionalProperties")
+    elif schema_type == "array":
+        if "prefixItems" in schema:
+            assert isinstance(schema["prefixItems"], list), path
+            for idx, item in enumerate(schema["prefixItems"]):
+                _assert_closed_schema(item, f"{path}.prefixItems[{idx}]")
+        assert "items" in schema, path
+        _assert_closed_schema(schema["items"], f"{path}.items")
+    else:
+        assert schema_type in {"string", "integer", "number", "boolean", "null"}, path
 
 
 def test_runtime_refs_resolve_and_invoke_all_five_operations(tmp_path: Path) -> None:
@@ -116,14 +157,17 @@ def test_runtime_refs_resolve_and_invoke_all_five_operations(tmp_path: Path) -> 
     resolved_koru = get_strategy("koru")
     assert resolved_koru is not None
     assert resolved_koru.id == "ide_chat"
+    assert isinstance(resolved_koru.label, str) and resolved_koru.label
     assert get_strategy("nonexistent-provider-xyz") is None
 
     active = by_id["resolve_korullm_active_strategy"]()
     assert isinstance(active.id, str) and active.id
+    assert isinstance(active.label, str) and active.label
 
     env_strategy, env_meta = by_id["resolve_korullm_strategy_from_env"]()
     assert env_strategy.id == env_meta.provider
-    assert isinstance(env_meta.source, str)
+    assert isinstance(env_meta.source, str) and env_meta.source
+    assert {f.name for f in dataclasses.fields(env_meta)} == {"provider", "model", "source"}
 
     ok, detail = by_id["probe_korullm_subllm_route"](tmp_path, route_function="plan")
     assert isinstance(ok, bool)
